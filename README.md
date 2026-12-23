@@ -1,8 +1,25 @@
 # 小阅助 v6.0.0
 
-100% 离线 Android 答题卡制作与批改系统：老师在手机上制作答题卡 → 导出打印 → 用标准卷校准 → 实时相机批改 → 成绩分析 / CSV 导出。无需网络，数据保存在本机。
+![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white)
+![Kotlin](https://img.shields.io/badge/Kotlin-1.9.22-7F52FF?logo=kotlin&logoColor=white)
+![Compose](https://img.shields.io/badge/Jetpack%20Compose-2024.02-4285F4)
+![Offline](https://img.shields.io/badge/100%25-Offline-0D9488)
+![Version](https://img.shields.io/badge/version-v6.0.0-2563EB)
 
-> 本分支 `v6-redesign` 基于 `发行版` v5.0.1（`acfd05f`）做了一次大改，保留原有主流程，重做了校准、学生管理、成绩快照、相机与全部界面。原 v5.0.1 保留在 `发行版` 分支。
+**100% 离线 Android 答题卡制作与批改系统**：老师在手机上制作答题卡 → 导出打印 → 用标准卷校准 → 实时相机批改 → 成绩分析 / CSV 导出。无需网络，数据保存在本机。
+
+> **当前默认分支 `master` 即 v6.0.0**（2026-12-24）。`v6-redesign` 是本次大改的开发分支；`发行版` 已同步到 v6.0.0；上一版已验证的 v5.0.1 保留在 tag `v5.0.1`（`acfd05f`），v5.0.0 在 master 历史中。
+
+## 下载与安装
+
+- **正式 APK（推荐，ARM，14.87 MB）**：[`release/xiaoyuezhu-v6.0.0.apk`](release/xiaoyuezhu-v6.0.0.apk)  
+  SHA-256：`22648F0227F33ED196CD10E9CF43A3CE11BBEAB53F17E2762AFE9D733DB3244C`  
+  versionCode 18 / versionName 6.0.0；minSdk 26（Android 8.0+）；仅 `arm64-v8a` + `armeabi-v7a`；v2 签名（证书与原发布密钥一致，可直接覆盖安装 v5.x）。
+- 首次安装需允许「安装未知来源应用」；相机权限在第一次进入校准/批改时申请。
+- 调试包（含 x86_64，可装模拟器，72.9 MB）不随仓库发布；可自行 `./gradlew :app:assembleDebug`。
+- 旧版 v5.0.1 APK 仍在旧本地构建目录/历史中；需要时可从 tag `v5.0.1` 构建。
+
+> **注意**：本版 APK 是 ARM 包；如果你的测试机是 x86 模拟器，请用 debug 包。真机（OPPO Reno6 等 ARM 手机）装正式包即可。
 
 ## 这一版改了什么
 
@@ -153,6 +170,39 @@ $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME
 - Release APK 只含 ARM ABI（`arm64-v8a` + `armeabi-v7a`），不能在 x86 模拟器安装；debug 包保留全部 ABI。
 - 真实打印件的光照、透视、折痕、打印裁边等仍需实物回归；自测只覆盖合成渲染 + 几何变换。
 - `ScannerSelfTestActivity` / `SeedDemoActivity` / `ScanResultPreviewActivity` 只存在于 debug 源码，不会进入 release；release 的 `MainActivity` 无启动入口指向它们。
+
+## 版本与分支
+
+| 分支 / tag | 版本 | 说明 |
+|---|---|---|
+| `master`（默认分支） | **v6.0.0** | 当前首页版本，与 `发行版` 指向同一提交 `f76de31` |
+| `发行版` | **v6.0.0** | 发布分支，与 `master` 同步 |
+| `v6-redesign` | **v6.0.0** | 本次大改开发分支（与 `master` 同一提交）；后续开发可在此分支继续 |
+| `v5.0.1`（tag） | v5.0.1 | 上一版已验证版本，提交 `acfd05f` |
+| 历史 | v5.0.0 | 更早版本，位于 master 历史中 |
+
+- 从 v5.x 直接安装 v6.0.0 正式 APK 可覆盖安装（同一发布证书）；数据库会从 v2 自动迁移到 v3，旧成绩保留。
+- 旧版 v5.0.1 的解答（`发行版`、`master`）仍可从 tag `v5.0.1` 检出；v6 的所有改动都在 `f76de31`。
+- 本仓库不包含 keystore；自行构建 release 需恢复 `xiaoyuezhu.keystore`。
+- 本次大改未改动原 v5 的 `发行版` 历史提交；`发行版` 仅快进到 v6.0.0。
+
+## 目录结构（主要）
+
+```
+app/src/main/java/com/xiaoyuezhu/app/
+  engine/        LayoutEngine / CanvasDrawer / PaperGenerator（1800 画布、3 题/行自适应）
+  scanner/       PageFinder / BubbleDetector / LayoutMatcher / CalibrationProcessor / FillAnalyzer / ScanProcessor
+  grader/        GradeEngine + AnswerKeyMatcher（判分与答案比对纯逻辑）
+  domain/        model（Paper/Exam/Grade/GradedQuestion/MasterTemplate/TemplateJson）
+                 analytics（ExamAnalytics / ExamCsvExporter）
+                 imports（StudentImportParser / StudentRosterRules）
+                 repository（接口）
+  data/          Room entity/DAO/迁移/Repository 实现
+  ui/            theme + components（设计系统）+ home/grading/paper/classui/student/camera/scan/exam/settings/tutorial
+  core/log/      Timber 文件日志、崩溃捕获
+app/src/test/    117 个 JVM 单测
+app/src/debug/   模拟器自测/演示数据（不进入 release）
+```
 
 ## 联系作者
 
