@@ -1,98 +1,130 @@
 package com.xiaoyuezhu.app.scanner
 
 import androidx.camera.core.ImageProxy
-import org.opencv.core.*
-import org.opencv.imgproc.Imgproc
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
 import timber.log.Timber
 import java.nio.ByteBuffer
 
 /**
- * Converts CameraX ImageProxy to OpenCV Mat.
+ * Converts a CameraX ImageProxy to an OpenCV grayscale Mat.
  *
- * Direct Y-plane extraction from YUV_420_888 — avoids the NV21 interleaving
- * copy-paste dance. Handles EXIF rotation and pixel stride correctly.
+ * Extracts the Y plane directly from YUV_420_888 (no NV21 interleaving copy),
+ * handles row/pixel stride padding safely, and applies the display rotation
+ * with [Core.rotate] so the full frame is preserved in the correct orientation.
  */
 object ScanFrameConverter {
 
     /**
-     * Extract grayscale Mat from ImageProxy.
-     * Returns null if image is unavailable or conversion fails.
+     * Extract a rotated grayscale Mat from [proxy].
+     * Returns null if the image is unavailable or conversion fails.
      */
     fun toGray(proxy: ImageProxy): Mat? {
-        return try {
+        var created: Mat? = null
+        try {
             val image = proxy.image ?: return null
             val planes = image.planes
             if (planes.isEmpty()) return null
 
             val w = image.width
             val h = image.height
+            if (w <= 0 || h <= 0) return null
 
-            // Plane[0] is Y (luminance) — already grayscale
+            // Plane[0] is Y (luminance) — already grayscale.
             val yPlane = planes[0]
             val yBuffer = yPlane.buffer
             val yRowStride = yPlane.rowStride
             val yPixelStride = yPlane.pixelStride
 
             val gray = Mat(h, w, CvType.CV_8UC1)
+            created = gray
+            fillYPlane(gray, yBuffer, w, h, yRowStride, yPixelStride)
 
-            if (yPixelStride == 1 && yRowStride == w) {
-                // Fast path: contiguous Y plane
-                val data = ByteArray(yBuffer.remaining())
-                yBuffer.get(data)
-                gray.put(0, 0, data)
-            } else {
-                // Slow path: extract row by row (handles stride/padding)
-                val rowBuf = ByteArray(w)
-                for (row in 0 until h) {
-                    yBuffer.position(row * yRowStride)
-                    if (yPixelStride == 1) {
-                        yBuffer.get(rowBuf, 0, w)
-                    } else {
-                        for (col in 0 until w) {
-                            yBuffer.position(row * yRowStride + col * yPixelStride)
-                            rowBuf[col] = if (yBuffer.hasRemaining()) yBuffer.get() else 0
-                        }
-                    }
-                    gray.put(row, 0, rowBuf)
-                }
+            // imageInfo.rotationDegrees = clockwise rotation needed to align the
+            // sensor image with the display.
+            val cwDegrees = ((proxy.imageInfo.rotationDegrees % 360) + 360) % 360
+            if (cwDegrees == 0) {
+                created = null
+                return gray
             }
-
-            // Handle EXIF rotation
-            val rotation = proxy.imageInfo.rotationDegrees
-            if (rotation != 0) {
-                val rotated = rotateMat(gray, rotation)
-                gray.release()
-                rotated
-            } else {
-                gray
-            }
+            val rotated = rotateMat(gray, cwDegrees)
+            gray.release()
+            created = null
+            return rotated
         } catch (e: Exception) {
+            created?.release()
             Timber.e(e, "帧转换失败")
-            null
+            return null
         }
     }
 
     /**
-     * Rotate the image to match display orientation.
+     * Copy the Y plane into [gray] row by row. Handles row stride padding
+     * (rowStride > width), pixel stride (interleaved planes), and truncated
+     * buffers (pads with 0) without out-of-bounds reads.
+     */
+    private fun fillYPlane(
+        gray: Mat,
+        yBuffer: ByteBuffer,
+        w: Int,
+        h: Int,
+        rowStride: Int,
+        pixelStride: Int
+    ) {
+        val limit = yBuffer.limit()
+        // Fast path: contiguous Y plane with at least w*h bytes available.
+        if (pixelStride == 1 && rowStride == w && limit >= w * h) {
+            val data = ByteArray(w * h)
+            val dup = yBuffer.duplicate()
+            dup.position(0)
+            dup.get(data, 0, w * h)
+            gray.put(0, 0, data)
+            return
+        }
+
+        val rowBuf = ByteArray(w)
+        for (row in 0 until h) {
+            val rowStart = row * rowStride
+            if (rowStart >= limit) {
+                rowBuf.fill(0)
+            } else if (pixelStride == 1) {
+                val available = minOf(w, limit - rowStart)
+                if (available > 0) {
+                    val dup = yBuffer.duplicate()
+                    dup.position(rowStart)
+                    dup.get(rowBuf, 0, available)
+                }
+                if (available < w) rowBuf.fill(0, available, w)
+            } else {
+                for (col in 0 until w) {
+                    val idx = rowStart + col * pixelStride
+                    rowBuf[col] = if (idx >= 0 && idx < limit) yBuffer.get(idx) else 0
+                }
+            }
+            gray.put(row, 0, rowBuf)
+        }
+    }
+
+    /**
+     * Rotate the image clockwise by [cwDegrees] to match display orientation.
      *
-     * imageInfo.rotationDegrees = CW rotation needed for sensor→display alignment.
-     * OpenCV getRotationMatrix2D rotates CCW, so we convert: CCW = (360 - CW) % 360.
+     * Uses [Core.rotate] instead of a warpAffine matrix: the full source is
+     * preserved and 90/270 outputs have the rotated dimensions (no clipping,
+     * no blank borders). Non-quarter-turn angles are snapped to the nearest
+     * quarter turn (CameraX reports 0/90/180/270).
      */
     private fun rotateMat(src: Mat, cwDegrees: Int): Mat {
-        if (cwDegrees == 0) return src.clone()
-
-        // Convert clockwise to counter-clockwise for OpenCV
-        val ccwDegrees = (360 - cwDegrees) % 360
-        val center = Point((src.cols() / 2).toDouble(), (src.rows() / 2).toDouble())
-        val matrix = Imgproc.getRotationMatrix2D(center, ccwDegrees.toDouble(), 1.0)
+        val normalized = ((cwDegrees % 360) + 360) % 360
+        val quarterTurns = ((normalized + 45) / 90) % 4
+        if (quarterTurns == 0) return src.clone()
         val dst = Mat()
-        val size = if (ccwDegrees == 90 || ccwDegrees == 270) {
-            Size(src.rows().toDouble(), src.cols().toDouble())
-        } else {
-            Size(src.cols().toDouble(), src.rows().toDouble())
+        val code = when (quarterTurns) {
+            1 -> Core.ROTATE_90_CLOCKWISE
+            2 -> Core.ROTATE_180
+            else -> Core.ROTATE_90_COUNTERCLOCKWISE
         }
-        Imgproc.warpAffine(src, dst, matrix, size, Imgproc.INTER_LINEAR,
-            Core.BORDER_CONSTANT, Scalar(255.0))
+        Core.rotate(src, dst, code)
         return dst
     }
 }

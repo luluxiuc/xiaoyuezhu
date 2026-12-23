@@ -1,322 +1,253 @@
 package com.xiaoyuezhu.app.scanner
 
-import com.xiaoyuezhu.app.domain.model.CirclePos
-import org.opencv.core.*
+import org.opencv.core.Mat
+import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
+import org.opencv.core.Point
+import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import timber.log.Timber
 import kotlin.math.PI
-import kotlin.math.abs
-import kotlin.math.sqrt
 
 /**
- * Auto-discover all bubble positions from a warped answer sheet image.
+ * Detects bubble candidate centers on a warped calibration sheet.
  *
- * Uses a dual-strategy approach:
- * 1. Canny edge detection → finds circle OUTLINES (works for empty bubbles)
- * 2. Otsu threshold → finds filled circle INTERIORS (works for filled bubbles)
+ * The detector is deliberately layout-agnostic: it only returns candidate
+ * circle centers and never infers ID columns, answer rows or question
+ * boundaries. Calibration matches these candidates against the expected
+ * template layout (see [LayoutMatcher]).
  *
- * Merges both, filters by circularity, groups into row/column grid structure,
- * and identifies ID columns vs answer question rows.
+ * Strategy:
+ *  - Canny edges → contours: finds circle outlines, works for empty bubbles.
+ *  - Otsu threshold → contours: finds filled bubble interiors.
+ *  - Hough circles: fallback when the contour strategies return too few
+ *    candidates (e.g. blurry photos, sparse ID circles).
+ *  - Merge candidates by proximity and deduplicate.
  */
 object BubbleDetector {
 
-    /** Minimum circularity for a contour to be considered a bubble */
+    /** Minimum circularity for a contour to be considered a bubble. */
     private const val MIN_CIRCULARITY = 0.55
 
-    data class DiscoveredLayout(
-        val idColumns: List<List<CirclePos>>,    // one list per digit column, circles top-to-bottom
-        val questionRows: List<List<CirclePos>>,  // each row = option circles ordered left-to-right
-        val optionCount: Int,
-        val questionsPerRow: Int
-    )
+    /** Without a hint, run Hough when contour strategies find fewer candidates than this. */
+    private const val HOUGH_FALLBACK_MIN_CANDIDATES = 40
+
+    private const val MAX_CANDIDATES = 2000
+    private const val MIN_RADIUS_SCALE = 0.35f
+    private const val MAX_RADIUS_SCALE = 1.9f
 
     /**
-     * Discover all bubbles from the warped calibration sheet.
+     * Detect all bubble candidate centers on [warped] (grayscale Mat).
      *
-     * @param warped grayscale Mat, already perspective-corrected
-     * @param expectedOptionCount e.g., 4 for A/B/C/D
-     * @param studentIdDigits e.g., 2 for tens+ones digits
-     * @param expectedQuestions total expected questions (for validation)
-     * @param expectedQuestionsPerRow questions per visual row, from LayoutEngine (default 2)
+     * @param warped grayscale, already perspective-corrected
+     * @param expectedRadius nominal bubble radius in warped pixels
+     *        (`45 * (scaleX + scaleY) / 2`); used for contour/radius filters
+     *        and the Hough fallback range.
+     * @param minExpectedCandidates optional expected bubble count hint. When
+     *        the contour strategies find fewer than ~60% of it (or fewer than
+     *        40 without a hint), Hough circles are used to supplement them.
+     *        Defaults to 0, so the 2-argument contract signature still works.
+     * @return candidate centers (not ordered; may contain extra noise).
      */
-    fun discover(
+    fun detectCandidates(
         warped: Mat,
-        expectedOptionCount: Int,
-        studentIdDigits: Int,
-        expectedQuestions: Int,
-        expectedQuestionsPerRow: Int = 2
-    ): DiscoveredLayout? {
-        val w = warped.cols()
-        val h = warped.rows()
-        val estimatedRadius = (w * 45.0 / 1800.0).toInt().coerceIn(20, 45)  // ~30px at 1200w
+        expectedRadius: Float,
+        minExpectedCandidates: Int = 0
+    ): List<Pt> {
+        if (warped.empty()) return emptyList()
+        if (warped.cols() <= 0 || warped.rows() <= 0) return emptyList()
+        val r = if (expectedRadius.isFinite() && expectedRadius > 1f) expectedRadius else 30f
 
-        Timber.d("BubbleDetector: 图像=%dx%d 预估半径=%d", w, h, estimatedRadius)
+        val canny = safeDetect("Canny") { detectViaCanny(warped, r) }
+        val otsu = safeDetect("Otsu") { detectViaOtsu(warped, r) }
+        val contourMerged = mergeCandidates(canny + otsu, r * 0.6f)
 
-        // ── Strategy 1: Canny → contour (finds circle outlines, both empty and filled) ──
-        val cannyCenters = detectViaCanny(warped, estimatedRadius)
-        Timber.d("  Canny检测: ${cannyCenters.size} 个圆心")
-
-        // ── Strategy 2: Otsu → contour (finds filled circle interiors) ──
-        val otsuCenters = detectViaOtsu(warped, estimatedRadius)
-        Timber.d("  Otsu检测: ${otsuCenters.size} 个圆心")
-
-        // ── Merge (union by proximity) ──
-        val merged = mergeCenters(cannyCenters + otsuCenters, estimatedRadius * 0.6)
-        Timber.d("  合并后: ${merged.size} 个圆心")
-
-        if (merged.size < expectedOptionCount * expectedQuestions * 0.4) {
-            Timber.w("BubbleDetector: 检测到的圆太少 (${merged.size}), 预期至少 ${expectedOptionCount * expectedQuestions * 0.4}")
-            // Try HoughCircles as fallback
-            val hough = detectViaHough(warped, estimatedRadius)
-            Timber.d("  Hough fallback: ${hough.size} 个圆心")
-            if (hough.size > merged.size) {
-                val houghMerged = mergeCenters(hough + merged, estimatedRadius * 0.5)
-                Timber.d("  Hough合并后: ${houghMerged.size}")
-                return buildLayout(houghMerged, w, h, expectedOptionCount, studentIdDigits,
-                    expectedQuestions, expectedQuestionsPerRow)
+        val houghThreshold = maxOf(
+            HOUGH_FALLBACK_MIN_CANDIDATES,
+            (minExpectedCandidates.coerceAtLeast(0) * 0.6f).toInt()
+        )
+        var merged = contourMerged
+        if (merged.size < houghThreshold) {
+            val hough = safeDetect("Hough") { detectViaHough(warped, r) }
+            if (hough.isNotEmpty()) {
+                val combined = mergeCandidates(hough + merged, r * 0.5f)
+                if (combined.size > merged.size) merged = combined
             }
-            return null
         }
 
-        return buildLayout(merged, w, h, expectedOptionCount, studentIdDigits,
-            expectedQuestions, expectedQuestionsPerRow)
+        if (merged.size > MAX_CANDIDATES) merged = merged.take(MAX_CANDIDATES)
+        Timber.d(
+            "BubbleDetector: Canny=%d Otsu=%d → merged=%d candidates (r=%.1f, hint=%d)",
+            canny.size, otsu.size, merged.size, r, minExpectedCandidates
+        )
+        return merged
     }
+
+    private fun safeDetect(label: String, block: () -> List<Pt>): List<Pt> =
+        try {
+            block()
+        } catch (e: Exception) {
+            Timber.w(e, "BubbleDetector: %s 检测失败", label)
+            emptyList()
+        }
 
     // ── Detection strategies ──
 
-    private fun detectViaCanny(gray: Mat, estRadius: Int): List<Point> {
+    private fun detectViaCanny(gray: Mat, radius: Float): List<Pt> {
         val edges = Mat()
         try {
-            // Canny finds circle outline edges
             Imgproc.Canny(gray, edges, 40.0, 120.0)
-            // Dilate slightly to connect fragmented outlines
-            Imgproc.dilate(edges, edges,
-                Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0)))
-            return extractCircleCenters(edges, estRadius)
+            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(3.0, 3.0))
+            try {
+                Imgproc.dilate(edges, edges, kernel)
+            } finally {
+                kernel.release()
+            }
+            return extractCircleCenters(edges, radius)
         } finally {
             edges.release()
         }
     }
 
-    private fun detectViaOtsu(gray: Mat, estRadius: Int): List<Point> {
+    private fun detectViaOtsu(gray: Mat, radius: Float): List<Pt> {
         val binary = Mat()
         try {
-            // Otsu threshold — adaptive to lighting
-            Imgproc.threshold(gray, binary, 0.0, 255.0,
-                Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU)
-            // Morphological open to remove noise
-            Imgproc.morphologyEx(binary, binary, Imgproc.MORPH_OPEN,
-                Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0)))
-            return extractCircleCenters(binary, estRadius)
+            Imgproc.threshold(
+                gray, binary, 0.0, 255.0,
+                Imgproc.THRESH_BINARY_INV + Imgproc.THRESH_OTSU
+            )
+            val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(5.0, 5.0))
+            try {
+                Imgproc.morphologyEx(binary, binary, Imgproc.MORPH_OPEN, kernel)
+            } finally {
+                kernel.release()
+            }
+            return extractCircleCenters(binary, radius)
         } finally {
             binary.release()
         }
     }
 
-    private fun detectViaHough(gray: Mat, estRadius: Int): List<Point> {
+    private fun detectViaHough(gray: Mat, radius: Float): List<Pt> {
+        val blurred = Mat()
         val circles = Mat()
         try {
-            // Gaussian blur first for Hough
-            val blurred = Mat()
             Imgproc.GaussianBlur(gray, blurred, Size(9.0, 9.0), 2.0)
-            val minR = (estRadius * 0.6).toInt().coerceAtLeast(15)
-            val maxR = (estRadius * 1.5).toInt().coerceAtMost(80)
-            // param2=15: lower accumulator threshold for better sensitivity on sparse ID circles
-            Imgproc.HoughCircles(blurred, circles, Imgproc.HOUGH_GRADIENT,
-                1.0, estRadius * 1.5, 100.0, 15.0, minR, maxR)
-            blurred.release()
-
-            val points = mutableListOf<Point>()
+            val minR = (radius * 0.5f).toInt().coerceAtLeast(8)
+            val maxR = (radius * MAX_RADIUS_SCALE).toInt().coerceAtLeast(minR + 1)
+            val minDist = (radius * 1.6f).toDouble().coerceAtLeast(10.0)
+            // param2=15: lower accumulator threshold for sensitivity on sparse
+            // circles; false positives are tolerated (the matcher is robust to
+            // extra candidates).
+            Imgproc.HoughCircles(
+                blurred, circles, Imgproc.HOUGH_GRADIENT,
+                1.0, minDist, 100.0, 15.0, minR, maxR
+            )
+            val points = ArrayList<Pt>()
             for (i in 0 until circles.cols()) {
-                val v = circles.get(0, i)
-                points.add(Point(v[0], v[1]))
+                val v = circles.get(0, i) ?: continue
+                if (v.size >= 2 && v[0].isFinite() && v[1].isFinite()) {
+                    points.add(Pt(v[0].toFloat(), v[1].toFloat()))
+                }
             }
             return points
-        } catch (e: Exception) {
-            Timber.w("HoughCircles失败: ${e.message}")
-            return emptyList()
         } finally {
+            blurred.release()
             circles.release()
         }
     }
 
     // ── Shared contour extraction ──
 
-    private fun extractCircleCenters(binary: Mat, estRadius: Int): List<Point> {
-        val contours = mutableListOf<MatOfPoint>()
-        Imgproc.findContours(binary, contours, Mat(),
-            Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE)
-
-        val centers = mutableListOf<Point>()
-        val minArea = PI * (estRadius * 0.4) * (estRadius * 0.4)  // ~500 at 40px
-        val maxArea = PI * (estRadius * 1.6) * (estRadius * 1.6)  // ~12800 at 40px
-
-        for (cnt in contours) {
-            val area = Imgproc.contourArea(cnt)
-            if (area < minArea || area > maxArea) continue
-
-            val peri = Imgproc.arcLength(MatOfPoint2f(*cnt.toArray()), true)
-            if (peri <= 0) continue
-
-            val circularity = 4.0 * PI * area / (peri * peri)
-            if (circularity < MIN_CIRCULARITY) continue
-
-            // Get center from moments
-            val moments = Imgproc.moments(cnt)
-            if (moments.m00 <= 0) continue
-            val cx = moments.m10 / moments.m00
-            val cy = moments.m01 / moments.m00
-
-            // Use minEnclosingCircle for radius sanity check
-            val center = Point()
-            val radius = FloatArray(1)
-            Imgproc.minEnclosingCircle(MatOfPoint2f(*cnt.toArray()), center, radius)
-            if (radius[0] < estRadius * 0.4 || radius[0] > estRadius * 1.8) continue
-
-            centers.add(Point(cx, cy))
-        }
-        return centers
-    }
-
-    // ── Merge nearby centers ──
-
-    private fun mergeCenters(all: List<Point>, proximityThreshold: Double): List<Point> {
-        if (all.isEmpty()) return emptyList()
-
-        // Sort by x then y for deterministic grouping
-        val sorted = all.sortedBy { it.x * 100000 + it.y }
-        val merged = mutableListOf<Point>()
-        val used = BooleanArray(sorted.size)
-
-        for (i in sorted.indices) {
-            if (used[i]) continue
-            var cx = sorted[i].x; var cy = sorted[i].y; var count = 1
-            for (j in i + 1 until sorted.size) {
-                if (used[j]) continue
-                val dx = sorted[j].x - cx / count
-                val dy = sorted[j].y - cy / count
-                if (sqrt(dx * dx + dy * dy) < proximityThreshold) {
-                    cx += sorted[j].x; cy += sorted[j].y; count++
-                    used[j] = true
+    private fun extractCircleCenters(binary: Mat, radius: Float): List<Pt> {
+        val contours = ArrayList<MatOfPoint>()
+        val hierarchy = Mat()
+        try {
+            Imgproc.findContours(
+                binary, contours, hierarchy,
+                Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_SIMPLE
+            )
+            val minArea = PI * (radius * MIN_RADIUS_SCALE) * (radius * MIN_RADIUS_SCALE)
+            val maxArea = PI * (radius * MAX_RADIUS_SCALE) * (radius * MAX_RADIUS_SCALE)
+            val minRadius = radius * MIN_RADIUS_SCALE
+            val maxRadius = radius * MAX_RADIUS_SCALE
+            val centers = ArrayList<Pt>()
+            for (cnt in contours) {
+                val area = Imgproc.contourArea(cnt)
+                if (area < minArea || area > maxArea) continue
+                val pts = cnt.toArray()
+                if (pts.size < 5) continue
+                val pts2f = MatOfPoint2f(*pts)
+                try {
+                    val peri = Imgproc.arcLength(pts2f, true)
+                    if (peri <= 0.0) continue
+                    val circularity = 4.0 * PI * area / (peri * peri)
+                    if (circularity < MIN_CIRCULARITY) continue
+                    val moments = Imgproc.moments(cnt)
+                    if (moments.m00 <= 0.0) continue
+                    val cx = moments.m10 / moments.m00
+                    val cy = moments.m01 / moments.m00
+                    // Radius sanity via minEnclosingCircle.
+                    val center = Point()
+                    val enclosingRadius = FloatArray(1)
+                    Imgproc.minEnclosingCircle(pts2f, center, enclosingRadius)
+                    if (enclosingRadius[0] < minRadius || enclosingRadius[0] > maxRadius) continue
+                    centers.add(Pt(cx.toFloat(), cy.toFloat()))
+                } finally {
+                    pts2f.release()
                 }
             }
-            merged.add(Point(cx / count, cy / count))
+            return centers
+        } finally {
+            for (c in contours) c.release()
+            hierarchy.release()
         }
-        return merged
     }
 
-    // ── Build grid layout ──
+    // ── Merge nearby candidates ──
 
-    private fun buildLayout(
-        centers: List<Point>, imgW: Int, imgH: Int,
-        optionCount: Int, studentIdDigits: Int,
-        expectedQuestions: Int, questionsPerRow: Int
-    ): DiscoveredLayout? {
-        Timber.d("buildLayout: ${centers.size}圆心, ${expectedQuestions}题, ${optionCount}选项, ${studentIdDigits}学号位")
+    private class Cluster(var sumX: Double, var sumY: Double, var count: Int) {
+        fun add(p: Pt) {
+            sumX += p.x
+            sumY += p.y
+            count++
+        }
 
-        // ── Step 1: Cluster circles by X into vertical columns ──
-        // This cleanly separates ID columns (left) from answer columns (right)
-        val allColumns = groupIntoColumns(centers, medianGap(centers, byY = false) * 0.6)
-        Timber.d("  X聚类: ${allColumns.size}列 → ${allColumns.map { it.size }.joinToString(",")}")
+        val cx: Double get() = sumX / count
+        val cy: Double get() = sumY / count
+    }
 
-        if (allColumns.isEmpty()) return null
-
-        // ── Step 2: Identify ID columns ──
-        // ID columns: leftmost groups with ~10 circles (digits 0-9), sorted top-to-bottom
-        // Answer columns: everything else, each has circles for one option slot
-        val sortedCols = allColumns.sortedBy { it.first().x }
-        val idColumns = mutableListOf<List<CirclePos>>()
-        val answerCols = mutableListOf<List<Point>>()
-
-        for (col in sortedCols) {
-            val sorted = col.sortedBy { it.y }
-            // ID column: has ~10 circles (digits), tightly packed vertically
-            if (idColumns.size < studentIdDigits && sorted.size in 6..14) {
-                idColumns.add(sorted.map { CirclePos(it.x.toFloat(), it.y.toFloat()) })
-                Timber.d("  ID列${idColumns.size}: ${sorted.size}个圆, x≈${"%.0f".format(sorted.first().x)}")
+    /**
+     * Greedy proximity clustering (deterministic: candidates sorted by x then y,
+     * each joins the nearest existing cluster within [proximity], else starts a
+     * new one). Returns the cluster means.
+     */
+    private fun mergeCandidates(all: List<Pt>, proximity: Float): List<Pt> {
+        val sorted = all
+            .filter { it.x.isFinite() && it.y.isFinite() }
+            .sortedWith(compareBy<Pt> { it.x }.thenBy { it.y })
+        if (sorted.isEmpty()) return emptyList()
+        val prox2 = proximity.toDouble() * proximity
+        val clusters = ArrayList<Cluster>()
+        for (p in sorted) {
+            var bestIdx = -1
+            var bestD2 = prox2
+            for (i in clusters.indices) {
+                val c = clusters[i]
+                val dx = p.x - c.cx
+                val dy = p.y - c.cy
+                val d2 = dx * dx + dy * dy
+                if (d2 <= bestD2) {
+                    bestD2 = d2
+                    bestIdx = i
+                }
+            }
+            if (bestIdx >= 0) {
+                clusters[bestIdx].add(p)
             } else {
-                answerCols.add(sorted)
+                clusters.add(Cluster(p.x.toDouble(), p.y.toDouble(), 1))
             }
         }
-
-        // ── Step 3: Build answer rows ──
-        // Answer columns map to option positions (A, B, C, D from left to right)
-        // Within each option column, circles at different Y = different questions
-        // Group answer circles by Y to form rows
-        val allAnswerCenters = answerCols.flatten()
-        if (allAnswerCenters.isEmpty()) {
-            Timber.w("无答案圆")
-            return null
-        }
-        // Group by Y with a fixed tolerance (30px at 1200w ≈ 2.5% of height).
-        // Don't use median gap — it's dominated by tiny intra-row jitter and
-        // produces too-small tolerances that fragment rows.
-        val answerRows = groupIntoRows(allAnswerCenters, 30.0)
-        Timber.d("  答案行(Y容差=30): ${answerRows.size}行 → ${answerRows.map { it.size }.joinToString(",")}")
-
-        // Filter: keep rows with enough circles for at least 1 question (adaptive layout)
-        val minPerRow = maxOf(optionCount, 4)
-        val validRows = answerRows
-            .filter { it.size >= minPerRow }
-            .map { row ->
-                row.sortedBy { it.x }.map { CirclePos(it.x.toFloat(), it.y.toFloat()) }
-            }
-
-        val totalCircles = validRows.sumOf { it.size }
-        val expectedTotal = expectedQuestions * optionCount
-        Timber.d("布局: ${idColumns.size}学号列, ${validRows.size}答案行, " +
-                "共${totalCircles}个答案圆, 预期${expectedTotal}, 图像=${imgW}x${imgH}")
-
-        if (totalCircles < expectedTotal * 0.5) {
-            Timber.w("答案圆太少: ${totalCircles} < ${expectedTotal * 0.5}")
-            return null
-        }
-
-        return DiscoveredLayout(idColumns, validRows, optionCount, questionsPerRow)
+        return clusters.map { Pt(it.cx.toFloat(), it.cy.toFloat()) }
     }
-
-    private fun medianGap(pts: List<Point>, byY: Boolean): Double {
-        val sorted = pts.sortedBy { if (byY) it.y else it.x }
-        val gaps = (1 until sorted.size)
-            .map { if (byY) sorted[it].y - sorted[it - 1].y else sorted[it].x - sorted[it - 1].x }
-            .filter { it > 0 }.sorted()
-        return if (gaps.isNotEmpty()) gaps[gaps.size / 2] else if (byY) 30.0 else 50.0
-    }
-
-    // ── Grid grouping helpers ──
-
-    private fun groupIntoRows(pts: List<Point>, yTolerance: Double): List<List<Point>> {
-        if (pts.isEmpty()) return emptyList()
-        val sorted = pts.sortedBy { it.y }
-        val rows = mutableListOf<MutableList<Point>>()
-        rows.add(mutableListOf(sorted[0]))
-
-        for (i in 1 until sorted.size) {
-            val gap = sorted[i].y - sorted[i - 1].y
-            if (gap <= yTolerance) {
-                rows.last().add(sorted[i])
-            } else {
-                rows.add(mutableListOf(sorted[i]))
-            }
-        }
-        return rows.filter { it.size >= 2 }  // at least 2 circles per row
-    }
-
-    private fun groupIntoColumns(pts: List<Point>, xTolerance: Double): List<List<Point>> {
-        if (pts.isEmpty()) return emptyList()
-        val sorted = pts.sortedBy { it.x }
-        val cols = mutableListOf<MutableList<Point>>()
-        cols.add(mutableListOf(sorted[0]))
-
-        for (i in 1 until sorted.size) {
-            val gap = sorted[i].x - sorted[i - 1].x
-            if (gap <= xTolerance) {
-                cols.last().add(sorted[i])
-            } else {
-                cols.add(mutableListOf(sorted[i]))
-            }
-        }
-        return cols
-    }
-
 }

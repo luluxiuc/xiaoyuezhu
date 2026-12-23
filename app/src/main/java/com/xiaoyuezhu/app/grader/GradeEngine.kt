@@ -1,10 +1,31 @@
 package com.xiaoyuezhu.app.grader
 
 import com.xiaoyuezhu.app.domain.model.AnswerItemJson
+import com.xiaoyuezhu.app.domain.model.GradedQuestion
 import com.xiaoyuezhu.app.domain.model.StudentAnswerJson
 import kotlinx.serialization.json.Json
-import timber.log.Timber
 
+/**
+ * Pure grading engine (no Android/OpenCV/Timber dependencies so it can be unit
+ * tested on the JVM).
+ *
+ * The correct answer comes from the paper's preset answer key (the answer card
+ * editor is the single source of truth). Per question:
+ *
+ *  - **blank**: the student selected nothing → 0, `blankCount++`.
+ *  - **correct (full)**: selected set == correct set (order-insensitive) → max
+ *    score, `correctCount++`.
+ *  - **partial**: non-empty, not full, no wrong option, at least one correct
+ *    option (only possible for multi-select / correct set > 1) → max/2,
+ *    `partialCount++`.
+ *  - **wrong**: everything else (including overfilling a single-select question
+ *    and any selection containing a wrong option) → 0, `wrongCount++`.
+ *
+ * `correctCount + partialCount + wrongCount + blankCount == question count`.
+ * Partial credit is NOT counted as wrong.
+ *
+ * `studentName` is not part of grading; the caller snapshots it separately.
+ */
 object GradeEngine {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -12,35 +33,23 @@ object GradeEngine {
     data class GradingResult(
         val score: Double,
         val correctCount: Int,
+        val partialCount: Int,
         val wrongCount: Int,
         val blankCount: Int,
-        val details: List<QuestionResult>
-    )
-
-    data class QuestionResult(
-        val index: Int,
-        val correctAnswer: List<String>,
-        val studentAnswer: List<String>,
-        val isCorrect: Boolean,
-        val isPartial: Boolean,  // multi-select: some correct options selected, no wrong ones
-        val isBlank: Boolean,
-        val earnedScore: Double,
-        val maxScore: Double
+        /** Per-question snapshot, serialized into `Grade.detailsJson` by the caller. */
+        val details: List<GradedQuestion>
     )
 
     /**
-     * Grade a student's answers against correct answers.
+     * Grade a student's answers against the preset correct answers.
      *
-     * Multi-select logic:
-     * - Full match (all correct, no extra): full score
-     * - Partial match (some correct options, no wrong ones): half score
-     * - Wrong answer (includes any wrong option): zero
-     * - Blank (no selection): zero
-     *
-     * @param correctAnswerJson JSON array of AnswerItemJson
-     * @param studentAnswerJson JSON StudentAnswerJson
-     * @param questionScores per-question max scores; if empty, split totalScore equally
-     * @param totalScore fallback total if questionScores is empty
+     * @param correctAnswerJson JSON array of `AnswerItemJson` (preset key)
+     * @param studentAnswerJson JSON `StudentAnswerJson` (scan output)
+     * @param totalScore fallback total; used when [questionScores] does not have
+     *        exactly one entry per question (equal split, legacy behavior)
+     * @param questionScores per-question max scores, indexed like the key
+     * @return grading result, or null when the key is empty or either JSON
+     *         payload cannot be decoded
      */
     fun grade(
         correctAnswerJson: String,
@@ -53,12 +62,10 @@ object GradeEngine {
             val studentAnswer: StudentAnswerJson = json.decodeFromString(studentAnswerJson)
 
             val totalQuestions = correctAnswers.size
-            if (totalQuestions == 0) {
-                Timber.e("正确答案为空，无法判分")
-                return null
-            }
+            if (totalQuestions == 0) return null
 
-            // Determine per-question scores
+            // Per-question scores: exact per-question list when its length
+            // matches the key, otherwise equal split of totalScore (legacy).
             val perQuestionScores = if (questionScores.size == totalQuestions) {
                 questionScores
             } else {
@@ -67,49 +74,47 @@ object GradeEngine {
 
             var totalEarned = 0.0
             var correctCount = 0
+            var partialCount = 0
             var wrongCount = 0
             var blankCount = 0
-            val details = mutableListOf<QuestionResult>()
+            val details = ArrayList<GradedQuestion>(totalQuestions)
 
             for (correctItem in correctAnswers) {
                 val qi = correctItem.questionIndex
-                val studentItem = studentAnswer.answers.find { it.questionIndex == qi }
-                val studentSelected = studentItem?.selectedOptions ?: emptyList()
-                val correctSet = correctItem.selectedOptions.toSet()
-                val studentSet = studentSelected.toSet()
+                val studentItem = studentAnswer.answers.firstOrNull { it.questionIndex == qi }
+                val correctList = correctItem.selectedOptions.distinct()
+                val studentList = (studentItem?.selectedOptions ?: emptyList()).distinct()
+                val correctSet = correctList.toSet()
+                val studentSet = studentList.toSet()
                 val maxScore = perQuestionScores.getOrElse(qi) { totalScore / totalQuestions }
 
-                val isBlank = studentSelected.isEmpty()
+                // Four mutually exclusive states; blank takes precedence so an
+                // empty preset key + empty answer is blank, not "full".
+                val isBlank = studentSet.isEmpty()
                 val isFullCorrect = !isBlank && studentSet == correctSet
-
-                // Partial: at least one correct selected, no wrong ones, but not all correct
                 val hasWrong = studentSet.any { it !in correctSet }
                 val hasCorrect = studentSet.any { it in correctSet }
                 val isPartial = !isBlank && !isFullCorrect && !hasWrong && hasCorrect
 
                 val earnedScore = when {
                     isFullCorrect -> maxScore
-                    isPartial -> maxScore / 2.0  // half credit for partial match
+                    isPartial -> maxScore / 2.0
                     else -> 0.0
                 }
-
                 totalEarned += earnedScore
 
                 when {
-                    isFullCorrect -> correctCount++
-                    isPartial -> { /* counts as partial, not fully correct or wrong */
-                        // Count as wrong for simple stats
-                        wrongCount++
-                    }
                     isBlank -> blankCount++
+                    isFullCorrect -> correctCount++
+                    isPartial -> partialCount++
                     else -> wrongCount++
                 }
 
                 details.add(
-                    QuestionResult(
+                    GradedQuestion(
                         index = qi,
-                        correctAnswer = correctItem.selectedOptions,
-                        studentAnswer = studentSelected,
+                        correctAnswer = correctList,
+                        studentAnswer = studentList,
                         isCorrect = isFullCorrect,
                         isPartial = isPartial,
                         isBlank = isBlank,
@@ -119,19 +124,15 @@ object GradeEngine {
                 )
             }
 
-            val totalPossible = perQuestionScores.sum()
-
-            Timber.i("判分完成: 得分=$totalEarned/$totalPossible, 正确=$correctCount, 错误=$wrongCount, 未答=$blankCount")
-
             GradingResult(
                 score = totalEarned,
                 correctCount = correctCount,
+                partialCount = partialCount,
                 wrongCount = wrongCount,
                 blankCount = blankCount,
                 details = details
             )
         } catch (e: Exception) {
-            Timber.e(e, "判分失败: ${e.message}")
             null
         }
     }

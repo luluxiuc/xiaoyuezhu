@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".debug.ScannerSelfTestActivity"
+            android:exported="true"
+            android:label="Scanner Self Test" />
+        <activity
+            android:name=".debug.SeedDemoActivity"
+            android:exported="true"
+            android:label="Seed Demo" />
+        <activity
+            android:name=".debug.ScanResultPreviewActivity"
+            android:exported="true"
+            android:label="Scan Result Preview" />
+    </application>
+</manifest>

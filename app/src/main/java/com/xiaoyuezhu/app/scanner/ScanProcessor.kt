@@ -1,22 +1,46 @@
 package com.xiaoyuezhu.app.scanner
 
 import androidx.camera.core.ImageProxy
-import com.xiaoyuezhu.app.domain.model.*
+import com.xiaoyuezhu.app.domain.model.AnswerItemJson
+import com.xiaoyuezhu.app.domain.model.MasterTemplate
+import com.xiaoyuezhu.app.domain.model.StudentAnswerJson
+import com.xiaoyuezhu.app.domain.model.TemplateJson
+import com.xiaoyuezhu.app.engine.LayoutEngine
+import com.xiaoyuezhu.app.engine.PaperSpec
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.opencv.core.Core
 import org.opencv.core.Mat
+import org.opencv.core.Point
 import timber.log.Timber
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Sealed result types — public API, unchanged from original for UI compatibility.
+ * Sealed result types — public API used by the camera flow.
  */
 sealed class ScanFrameResult {
     data class Searching(val borderFound: Boolean, val triggerProgress: Int) : ScanFrameResult()
+
+    /** A student sheet was read: [studentAnswerJson] is a `StudentAnswerJson` JSON payload. */
     data class Success(val studentId: String, val studentAnswerJson: String) : ScanFrameResult()
-    data class Calibrated(val masterJson: String, val correctAnswerJson: String) : ScanFrameResult()
+
+    /**
+     * The calibration sheet was located and measured.
+     *
+     * @param masterJson version-3 `MasterTemplate` JSON
+     * @param detectedAnswerJson `List<AnswerItemJson>` JSON — answers detected
+     *        on the calibration sheet, to be compared with the preset key
+     * @param matchedBubbles expected bubbles resolved from detected centers
+     * @param totalBubbles total expected bubbles (ID columns + question options)
+     */
+    data class Calibrated(
+        val masterJson: String,
+        val detectedAnswerJson: String,
+        val matchedBubbles: Int = 0,
+        val totalBubbles: Int = 0
+    ) : ScanFrameResult()
+
     data class Error(val message: String) : ScanFrameResult()
     object Processing : ScanFrameResult()
 }
@@ -25,15 +49,25 @@ sealed class ScanFrameResult {
  * Central orchestrator for answer sheet scanning.
  *
  * Two modes:
- * - **Calibration**: scan a master sheet (correct answers filled, ID=00)
- *   → auto-discover bubble positions → detect fills → save MasterTemplate
- * - **Scanning**: scan a student sheet → use MasterTemplate positions → measure fills
- *   → classify using OMRChecker-style "largest gap" thresholding → return answers
+ * - **Calibration**: scan a filled master sheet → template-prior localization
+ *   ([CalibrationProcessor]) → version-3 `MasterTemplate` + detected answers.
+ *   The preset answer key is NOT touched here; the camera flow compares the
+ *   detected answers with the paper's preset key.
+ * - **Scanning**: scan a student sheet → use the master's bubble positions →
+ *   per-question thresholds → collect ALL filled options uniformly → return
+ *   `StudentAnswerJson`. Grading (and the correct answer key) is owned by
+ *   `GradeEngine`/`CameraViewModel`; this class never reads the answer key and
+ *   never decides single vs multi-select.
  */
 @Singleton
 class ScanProcessor @Inject constructor() {
 
-    private val json = Json { prettyPrint = false; ignoreUnknownKeys = true }
+    /** `encodeDefaults = true` keeps `MasterTemplate.version = 3` explicit in masterJson. */
+    private val json = Json {
+        prettyPrint = false
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
 
     // ── Mode state ──
     private var isCalibrationMode = false
@@ -51,15 +85,17 @@ class ScanProcessor @Inject constructor() {
 
     // ── Public API ──
 
-    /** Enter calibration mode. Template provides expected counts. */
+    /** Enter calibration mode. The template provides the expected bubble layout. */
     fun setCalibrationMode(template: TemplateJson) {
         this.templateJson = template
         this.isCalibrationMode = true
         this.masterTemplate = null
-        targetAR = template.canvasWidth.toDouble() / template.canvasHeight.toDouble()
+        targetAR = templateAspectRatio(template)
         reset()
-        Timber.i("校准模式: ${template.canvasWidth}x${template.canvasHeight}, " +
-                "${template.questionCount}题/${template.optionCount}选项")
+        Timber.i(
+            "校准模式: ${template.canvasWidth}x${template.canvasHeight}, " +
+                "${template.questionCount}题/${template.optionCount}选项"
+        )
     }
 
     /** Enter scan mode with a calibrated master template. */
@@ -70,7 +106,7 @@ class ScanProcessor @Inject constructor() {
         targetAR = if (master.warpWidth > 0 && master.warpHeight > 0) {
             master.warpWidth.toDouble() / master.warpHeight.toDouble()
         } else {
-            template.canvasWidth.toDouble() / template.canvasHeight.toDouble()
+            templateAspectRatio(template)
         }
         reset()
         Timber.i("扫描模式: master ${master.questions.size}题, warp=${master.warpWidth}x${master.warpHeight}")
@@ -113,6 +149,10 @@ class ScanProcessor @Inject constructor() {
                     } else {
                         runScan(gray, quad)
                     }
+                } catch (e: CalibrationException) {
+                    Timber.e("校准失败: ${e.message}")
+                    isProcessing = false
+                    ScanFrameResult.Error(e.message ?: "校准失败，请重新校准")
                 } catch (e: Exception) {
                     Timber.e(e, "处理失败")
                     ScanFrameResult.Error(e.message ?: "处理异常")
@@ -126,7 +166,7 @@ class ScanProcessor @Inject constructor() {
         }
     }
 
-    /** Reset for next scan cycle */
+    /** Reset for next scan cycle. */
     fun reset() {
         isProcessing = false
         frameCount = 0
@@ -137,37 +177,44 @@ class ScanProcessor @Inject constructor() {
     // ── Calibration pipeline ──
 
     private fun runCalibration(gray: Mat, quad: PageFinder.QuadResult): ScanFrameResult {
-        val t = templateJson!!
+        val t = templateJson ?: return ScanFrameResult.Error("未加载答题卡模板，请重新校准")
 
-        // Warp to normalized size
+        // Warp to the template's normalized size.
         val warpResult = PerspectiveTransformer.warp(gray, quad, targetAR)
         val warped = warpResult.warped
 
         try {
-            // Auto-discover bubbles + analyze fills → MasterTemplate
-            val calOutput = CalibrationProcessor.calibrate(
-                warped = warped,
-                optionCounts = t.optionCounts.ifEmpty { List(t.questionCount) { t.optionCount } },
-                studentIdDigits = t.studentIdDigits,
-                expectedQuestions = t.questionCount,
-                warpWidth = warpResult.dstWidth,
-                warpHeight = warpResult.dstHeight
-            )
-
-            if (calOutput == null) {
-                Timber.e("校准失败: 未找到足够的填涂气泡")
+            val calOutput = try {
+                CalibrationProcessor.calibrate(
+                    warped = warped,
+                    template = t,
+                    warpWidth = warpResult.dstWidth,
+                    warpHeight = warpResult.dstHeight
+                )
+            } catch (e: CalibrationException) {
+                Timber.e("校准失败: ${e.message}")
                 isProcessing = false
-                return ScanFrameResult.Error("校准失败：未检测到足够的填涂。请确保标准卷已正确填写，并在光线充足的环境下重试。")
+                return ScanFrameResult.Error(e.message ?: "校准失败，请重新校准")
             }
 
             val masterJsonStr = json.encodeToString(calOutput.master)
-            val correctJsonStr = json.encodeToString(calOutput.correctAnswers)
+            val detectedJsonStr = json.encodeToString(calOutput.correctAnswers)
 
-            Timber.i("校准成功: ${calOutput.master.questions.size}题, " +
-                    "${calOutput.master.idColumns.size}个学号列, " +
-                    "全局阈值=%.1f".format(calOutput.master.globalThreshold))
+            Timber.i(
+                "校准成功: %d题, %d个学号列, 匹配 %d/%d, 全局阈值=%.1f",
+                calOutput.master.questions.size,
+                calOutput.master.idColumns.size,
+                calOutput.matchedBubbles,
+                calOutput.totalBubbles,
+                calOutput.master.globalThreshold
+            )
 
-            return ScanFrameResult.Calibrated(masterJsonStr, correctJsonStr)
+            return ScanFrameResult.Calibrated(
+                masterJson = masterJsonStr,
+                detectedAnswerJson = detectedJsonStr,
+                matchedBubbles = calOutput.matchedBubbles,
+                totalBubbles = calOutput.totalBubbles
+            )
         } finally {
             warped.release()
         }
@@ -175,11 +222,38 @@ class ScanProcessor @Inject constructor() {
 
     // ── Scan pipeline ──
 
+    /**
+     * Debug/self-test hook: run the real scan pipeline on an already-warped
+     * grayscale Mat (full-image identity quad, target size from the master).
+     * Not used by production callers.
+     */
+    internal fun scanWarpedForTest(warped: Mat): ScanFrameResult {
+        val m = masterTemplate ?: return ScanFrameResult.Error("未加载母版模板，请先校准")
+        if (m.warpWidth <= 0 || m.warpHeight <= 0) {
+            return ScanFrameResult.Error("母版缺少 warp 尺寸，请重新校准")
+        }
+        val w = (warped.cols() - 1).coerceAtLeast(1).toDouble()
+        val h = (warped.rows() - 1).coerceAtLeast(1).toDouble()
+        val quad = PageFinder.QuadResult(
+            found = true,
+            tl = Point(0.0, 0.0),
+            tr = Point(w, 0.0),
+            bl = Point(0.0, h),
+            br = Point(w, h),
+            aspectRatio = (w / h),
+            confidence = 1.0
+        )
+        return runScan(warped, quad)
+    }
+
     private fun runScan(gray: Mat, quad: PageFinder.QuadResult): ScanFrameResult {
         val m = masterTemplate
             ?: return ScanFrameResult.Error("未加载母版模板，请先校准")
+        if (m.idColumns.isEmpty() || m.questions.isEmpty()) {
+            return ScanFrameResult.Error("母版数据不完整，请重新校准")
+        }
 
-        // Warp to EXACT same dimensions as calibration
+        // Warp to EXACT same dimensions as calibration.
         val warped = if (m.warpWidth > 0 && m.warpHeight > 0) {
             PerspectiveTransformer.warpToSize(gray, quad, m.warpWidth, m.warpHeight)
         } else {
@@ -187,71 +261,76 @@ class ScanProcessor @Inject constructor() {
         }
 
         try {
-            // Invert for measurement (dark=filled=high value)
+            // Measure each bubble at master positions (inverted gray: dark=filled=high).
+            val idMeasurements = ArrayList<List<Double>>(m.idColumns.size)
+            val answerMeasurements = ArrayList<List<Double>>(m.questions.size)
             val inverted = Mat()
-            Core.bitwise_not(warped, inverted)
-
-            // Measure each bubble at master positions
-            val idMeasurements = mutableListOf<List<Double>>()
-            for (col in m.idColumns) {
-                val colMeasures = col.circles.map { c ->
-                    FillAnalyzer.circleMean(inverted, c.cx, c.cy, c.r * 0.7f)
+            try {
+                Core.bitwise_not(warped, inverted)
+                for (col in m.idColumns) {
+                    idMeasurements.add(
+                        col.circles.map { c ->
+                            FillAnalyzer.circleMean(inverted, c.cx, c.cy, (c.r * 0.7f).coerceAtLeast(3f))
+                        }
+                    )
                 }
-                idMeasurements.add(colMeasures)
+                for (q in m.questions) {
+                    answerMeasurements.add(
+                        q.options.map { c ->
+                            FillAnalyzer.circleMean(inverted, c.cx, c.cy, (c.r * 0.7f).coerceAtLeast(3f))
+                        }
+                    )
+                }
+            } finally {
+                inverted.release()
             }
 
-            val answerMeasurements = mutableListOf<List<Double>>()
-            for (q in m.questions) {
-                val qMeasures = q.options.map { c ->
-                    FillAnalyzer.circleMean(inverted, c.cx, c.cy, c.r * 0.7f)
-                }
-                answerMeasurements.add(qMeasures)
-            }
-            inverted.release()
-
-            // Read student ID: per column, find the digit with max intensity above threshold
+            // ── Student ID: per column max + largest-gap / relative fallback,
+            //    requiring one clearly unique filled digit per column ──
             val studentId = readStudentId(idMeasurements)
+            val expectedIdDigits = if (m.studentIdDigits > 0) m.studentIdDigits else m.idColumns.size
+            if (studentId.isEmpty() || studentId.any { it == '?' }) {
+                return ScanFrameResult.Error(
+                    "学号识别不完整（识别到“${studentId.ifEmpty { "空" }}”），请重新扫描"
+                )
+            }
+            if (studentId.length != expectedIdDigits) {
+                return ScanFrameResult.Error(
+                    "学号识别失败：识别到 ${studentId.length} 位学号（“$studentId”），预期 $expectedIdDigits 位，请重新校准"
+                )
+            }
 
-            // Classify answers using calibration thresholds (with per-sheet re-derivation for robustness)
+            // Classify with per-question thresholds; legacy masters fall back to rowThresholds.
+            val questionThresholds = m.questionThresholds.ifEmpty { m.rowThresholds }
             val answerFills = FillAnalyzer.classify(
-                answerMeasurements, m.rowThresholds, m.globalThreshold,
+                measurements = answerMeasurements,
+                questionThresholds = questionThresholds,
+                globalThreshold = m.globalThreshold,
                 rederivePerSheet = true
             )
 
-            // Build answer output
+            // Collect ALL filled options for every question uniformly. Single vs
+            // multi-select is decided by GradeEngine against the paper's preset
+            // key; overfilling a single-select question is naturally wrong and
+            // is never blanked here. `correctOptions` on the master is ignored.
             val answers = answerFills.mapIndexed { qi, fills ->
-                val masterQ = m.questions.getOrNull(qi)
-                val isMultiSelect = (masterQ?.allCorrect?.size ?: 1) > 1
-                val selected = if (isMultiSelect) {
-                    // Multi-select: collect ALL filled options
-                    fills.indices.filter { fills[it] }.map { idx ->
-                        m.optionLabels.getOrElse(idx) { ('A' + idx).toString() }
+                val selected = fills.indices
+                    .filter { fills[it] }
+                    .map { optionIndex ->
+                        m.optionLabels.getOrElse(optionIndex) { ('A' + optionIndex).toString() }
                     }
-                } else {
-                    // Single-select: over-selection check
-                    val filledCount = fills.count { it }
-                    if (filledCount > 1) {
-                        // Student filled multiple options on a single-select question → wrong
-                        Timber.d("  题${qi + 1}: 单选涂多(填了${filledCount}个) → 判错")
-                        emptyList()
-                    } else {
-                        val maxIdx = fills.indices.maxByOrNull { answerMeasurements[qi][it] } ?: 0
-                        if (fills[maxIdx]) {
-                            val label = m.optionLabels.getOrElse(maxIdx) { ('A' + maxIdx).toString() }
-                            listOf(label)
-                        } else {
-                            emptyList()
-                        }
-                    }
-                }
-                AnswerItemJson(qi, selected)
+                AnswerItemJson(questionIndex = qi, selectedOptions = selected)
             }
 
-            Timber.i("扫描完成: 学号=$studentId, " +
-                    "已答=${answers.count { it.selectedOptions.isNotEmpty() }}/${answers.size}")
+            Timber.i(
+                "扫描完成: 学号=%s, 已答=%d/%d",
+                studentId, answers.count { it.selectedOptions.isNotEmpty() }, answers.size
+            )
 
-            val studentAnswer = StudentAnswerJson(studentId, answers)
-            return ScanFrameResult.Success(studentId, json.encodeToString(studentAnswer))
+            return ScanFrameResult.Success(
+                studentId = studentId,
+                studentAnswerJson = json.encodeToString(StudentAnswerJson(studentId, answers))
+            )
         } finally {
             warped.release()
         }
@@ -259,35 +338,71 @@ class ScanProcessor @Inject constructor() {
 
     /**
      * Read student ID from measured column intensities.
-     * For each column, find the digit (0-9) whose bubble is darkest.
-     * Uses per-column "largest gap" for threshold.
+     *
+     * For each digit column: find the darkest bubble; require a clear largest
+     * gap OR a relative fallback (max > 1.3 * mean and max > 15). In addition,
+     * the column must have a clearly unique mark: with a clear gap, exactly one
+     * bubble may exceed the gap threshold; without one, the maximum must lead
+     * the runner-up by at least 10. Otherwise the digit is `?` (rejected by the
+     * caller / ViewModel) instead of guessing.
      */
-    private fun readStudentId(
-        measurements: List<List<Double>>
-    ): String {
+    private fun readStudentId(measurements: List<List<Double>>): String {
         val sb = StringBuilder()
-
         for (colValues in measurements) {
-            if (colValues.isEmpty()) { sb.append("?"); continue }
-
-            val gapResult = FillAnalyzer.findLargestGap(colValues.toDoubleArray())
-
-            // Find the darkest digit
+            if (colValues.isEmpty()) {
+                sb.append('?')
+                continue
+            }
             val maxIdx = colValues.indices.maxByOrNull { colValues[it] } ?: 0
             val maxVal = colValues[maxIdx]
+            val gapResult = FillAnalyzer.findLargestGap(colValues.toDoubleArray())
 
-            // Check: is the max value above threshold AND clearly separated?
-            val isFilled = if (gapResult.hadClearSeparation) {
-                maxVal > gapResult.threshold
+            if (gapResult.hadClearSeparation) {
+                val threshold = gapResult.threshold
+                if (maxVal <= threshold) {
+                    sb.append('?')
+                    continue
+                }
+                val aboveThreshold = colValues.count { it > threshold }
+                if (aboveThreshold != 1) {
+                    // Two or more dark bubbles: ambiguous digit (two marks or smudge).
+                    sb.append('?')
+                    continue
+                }
+                sb.append(maxIdx)
             } else {
-                // No clear gap — use simple relative check
+                // No clear gap — relative fallback with a uniqueness margin.
                 val avg = colValues.average()
-                maxVal > avg * 1.3 && maxVal > 15.0
+                val secondMax = colValues.indices
+                    .filter { it != maxIdx }
+                    .maxOfOrNull { colValues[it] } ?: 0.0
+                if (maxVal > avg * 1.3 && maxVal > 15.0 && maxVal - secondMax >= 10.0) {
+                    sb.append(maxIdx)
+                } else {
+                    sb.append('?')
+                }
             }
-
-            sb.append(if (isFilled) maxIdx.toString() else "?")
         }
-
         return sb.toString()
+    }
+
+    /**
+     * Aspect ratio (width / height) of the template canvas. `TemplateJson.canvasHeight`
+     * is optional (0 for some hand-made/legacy templates), so derive it from
+     * [LayoutEngine] when missing — never divide by zero.
+     */
+    private fun templateAspectRatio(template: TemplateJson): Double {
+        val cw = template.canvasWidth.takeIf { it > 0 } ?: LayoutEngine.CANVAS_WIDTH
+        val ch = template.canvasHeight.takeIf { it > 0 } ?: run {
+            val questionCount = template.questionCount.coerceAtLeast(1)
+            val spec = PaperSpec(
+                title = "",
+                questionCount = questionCount,
+                optionCounts = List(questionCount) { template.optionCountFor(it) },
+                studentIdDigits = template.studentIdDigits.coerceAtLeast(1)
+            )
+            LayoutEngine().calculate(spec).canvasHeight
+        }
+        return if (cw > 0 && ch > 0) cw.toDouble() / ch.toDouble() else 1.414
     }
 }

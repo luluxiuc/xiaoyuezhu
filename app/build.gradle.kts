@@ -14,8 +14,8 @@ android {
         applicationId = "com.xiaoyuezhu.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 17
-        versionName = "5.0.1"
+        versionCode = 18
+        versionName = "6.0.0"
     }
 
     signingConfigs {
@@ -33,10 +33,15 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Release only needs real phones: keep ARM ABIs, drop x86/x86_64 OpenCV libs (~35 MB saved).
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
         }
     }
 
-    // Strip non-arm64 native libs for release to reduce APK size
+    // Release ABI filtering is done per-buildType via ndk.abiFilters below;
+    // keep legacy packaging for broad device compatibility.
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -57,6 +62,10 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     composeOptions {
@@ -103,4 +112,6 @@ dependencies {
     implementation(libs.lifecycle.runtime)
 
     implementation(libs.navigation.compose)
+
+    testImplementation("junit:junit:4.13.2")
 }

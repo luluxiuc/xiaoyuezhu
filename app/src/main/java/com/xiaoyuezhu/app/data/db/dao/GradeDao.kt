@@ -12,8 +12,27 @@ interface GradeDao {
     @Query("SELECT * FROM grades WHERE exam_id = :examId ORDER BY student_id ASC")
     suspend fun getGradesByExamOnce(examId: String): List<GradeEntity>
 
+    /** 按考试 + 学号读取成绩（唯一索引保证至多一条）。 */
+    @Query("SELECT * FROM grades WHERE exam_id = :examId AND student_id = :studentId LIMIT 1")
+    suspend fun getGrade(examId: String, studentId: String): GradeEntity?
+
+    /** 兼容旧调用：语义同 [getGrade]。 */
     @Query("SELECT * FROM grades WHERE exam_id = :examId AND student_id = :studentId LIMIT 1")
     suspend fun findByExamAndStudent(examId: String, studentId: String): GradeEntity?
+
+    /** 某班级所有考试中出现过的学号（含已删除学生的历史成绩学号），Flow 版本。 */
+    @Query(
+        "SELECT DISTINCT g.student_id FROM grades g INNER JOIN exams e ON g.exam_id = e.id " +
+            "WHERE e.class_id = :classId"
+    )
+    fun getStudentIdsWithGradesFlow(classId: String): Flow<List<String>>
+
+    /** 某班级所有考试中出现过的学号（含已删除学生的历史成绩学号），一次性读取。 */
+    @Query(
+        "SELECT DISTINCT g.student_id FROM grades g INNER JOIN exams e ON g.exam_id = e.id " +
+            "WHERE e.class_id = :classId"
+    )
+    suspend fun getStudentIdsWithGradesOnce(classId: String): List<String>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(grade: GradeEntity)

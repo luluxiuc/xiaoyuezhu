@@ -3,6 +3,7 @@ package com.xiaoyuezhu.app.di
 import android.content.Context
 import androidx.room.Room
 import com.xiaoyuezhu.app.data.db.AppDatabase
+import com.xiaoyuezhu.app.data.db.MIGRATION_2_3
 import com.xiaoyuezhu.app.data.db.dao.*
 import dagger.Module
 import dagger.Provides
@@ -22,7 +23,10 @@ object DatabaseModule {
             context,
             AppDatabase::class.java,
             "xiaoyuezhu.db"
-        ).fallbackToDestructiveMigration().build()
+        )
+            // 保留 v2 旧成绩数据：显式迁移 v2 → v3，禁止破坏性重建（不再使用 fallbackToDestructiveMigration）。
+            .addMigrations(MIGRATION_2_3)
+            .build()
     }
 
     @Provides fun providePaperDao(db: AppDatabase): PaperDao = db.paperDao()

@@ -13,7 +13,7 @@ import com.xiaoyuezhu.app.data.db.entity.*
         ExamEntity::class,
         GradeEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

@@ -9,6 +9,10 @@ interface ExamDao {
     @Query("SELECT * FROM exams WHERE class_id = :classId ORDER BY created_at DESC")
     fun getExamsByClass(classId: String): Flow<List<ExamEntity>>
 
+    /** 某班级全部考试（一次性读取，事务内同步 totalStudents/status 用）。 */
+    @Query("SELECT * FROM exams WHERE class_id = :classId ORDER BY created_at DESC")
+    suspend fun getExamsByClassOnce(classId: String): List<ExamEntity>
+
     @Query("SELECT * FROM exams WHERE id = :id")
     suspend fun getExamById(id: String): ExamEntity?
 
