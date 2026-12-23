@@ -12,6 +12,7 @@
 
 ## 下载与安装
 
+- **GitHub Releases（推荐）**：[v6.0.0 发布页](https://github.com/luluxiuc/xiaoyuezhu/releases/tag/v6.0.0)，APK 在附件 `xiaoyuezhu-v6.0.0.apk`；仓库内同时保留一份 [`release/xiaoyuezhu-v6.0.0.apk`](release/xiaoyuezhu-v6.0.0.apk)。
 - **正式 APK（推荐，ARM，14.87 MB）**：[`release/xiaoyuezhu-v6.0.0.apk`](release/xiaoyuezhu-v6.0.0.apk)  
   SHA-256：`22648F0227F33ED196CD10E9CF43A3CE11BBEAB53F17E2762AFE9D733DB3244C`  
   versionCode 18 / versionName 6.0.0；minSdk 26（Android 8.0+）；仅 `arm64-v8a` + `armeabi-v7a`；v2 签名（证书与原发布密钥一致，可直接覆盖安装 v5.x）。
